@@ -1,0 +1,41 @@
+{
+  "_doc": [
+    "Animation definitions: the single source of truth for the cat's art.",
+    "tools/build_atlas.py reads this + the sheet and writes public/sprites/cat.png and src/pet/atlas.json.",
+    "sheet: source sprite sheet (grid of cell x cell px). pixel: logical screen px per art px (drawn at a whole number of device px).",
+    "Each animation: fps (0 = still), loop, optional speed (art px moved per frame, so the feet don't slide),",
+    "and its frames when facing right/left as [row, [cols...]] in the sheet, or \"mirror\" to flip the other side.",
+    "Every animation's feet are aligned to one shared ground line, so no pose floats or sinks.",
+    "By default a whole animation shifts together (keeps hops the artist drew); align: \"frame\" grounds every frame on its own (paws always planted)."
+  ],
+  "sheet": "Free pack/cat 1.6.png",
+  "cell": 32,
+  "pixel": 4,
+  "animations": {
+    "stand":     { "fps": 0, "loop": true, "right": [1, [3]], "left": [1, [2]] },
+    "turn":      { "fps": 0, "loop": true, "right": [1, [0]], "left": "mirror" },
+    "walk":      { "fps": 8, "loop": true, "speed": 2, "align": "frame", "right": [6, [0, 1, 2, 3, 4, 5, 6, 7]], "left": [7, [0, 1, 2, 3, 4, 5, 6, 7]] },
+    "sit":       { "fps": 0, "loop": true, "right": [0, [5]], "left": [0, [4]] },
+    "crouch":    { "fps": 0, "loop": true, "right": [2, [3]], "left": [2, [2]] },
+    "loaf":      { "fps": 0, "loop": true, "right": [3, [1]], "left": [3, [0]] },
+    "doze":      { "fps": 0, "loop": true, "right": [3, [3]], "left": [3, [2]] },
+    "sleep1":    { "fps": 1.2, "loop": true, "right": [13, [0, 1]], "left": [12, [0, 1]] },
+    "sleep2":    { "fps": 1.2, "loop": true, "right": [15, [0, 1]], "left": [14, [0, 1]] },
+    "sleep3":    { "fps": 1.2, "loop": true, "right": [17, [0, 1]], "left": [16, [0, 1]] },
+    "sleep4":    { "fps": 1.2, "loop": true, "right": [18, [0, 1]], "left": [19, [0, 1]] },
+    "sniff":     { "fps": 6, "loop": true, "right": [23, [0, 1, 2, 3, 4, 5, 6, 7]], "left": [22, [0, 1, 2, 3, 4, 5, 6, 7]] },
+    "meow":      { "fps": 5, "loop": false, "right": "mirror", "left": [28, [0, 1, 2, 1, 0]] },
+    "yawn":      { "fps": 7, "loop": false, "right": "mirror", "left": [32, [0, 1, 2, 3, 4, 5, 6, 7]] },
+    "yawnLie":   { "fps": 7, "loop": false, "right": "mirror", "left": [35, [0, 1, 2, 3, 4, 5, 6, 7]] },
+    "wash":      { "fps": 6, "loop": true, "right": "mirror", "left": [36, [0, 1, 2, 3, 4, 5, 6, 7, 8]] },
+    "washLie":   { "fps": 6, "loop": true, "right": "mirror", "left": [38, [0, 1, 2, 3, 4, 5, 6]] },
+    "scratch":   { "fps": 10, "loop": true, "right": [40, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]], "left": [39, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]] },
+    "hiss":      { "fps": 4, "loop": true, "right": [42, [0, 1]], "left": [41, [0, 1]] },
+    "alert":     { "fps": 0, "loop": true, "right": "mirror", "left": [43, [0]] },
+    "swat":      { "fps": 12, "loop": false, "right": [47, [0, 1, 2, 3, 4, 5, 6]], "left": [46, [0, 1, 2, 3, 4, 5, 6]] },
+    "rear":      { "fps": 8, "loop": false, "right": "mirror", "left": [52, [0, 1, 2]] },
+    "dangle":    { "fps": 0, "loop": true, "right": "mirror", "left": [52, [2]] },
+    "leap":      { "fps": 0, "loop": true, "right": [6, [2]], "left": [7, [2]] },
+    "sprawl":    { "fps": 0, "loop": true, "right": [3, [8]], "left": [3, [9]] }
+  }
+}

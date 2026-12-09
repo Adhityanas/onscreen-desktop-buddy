@@ -1,28 +1,42 @@
-import type { Pose } from "./brain";
-import sheet from "./sprites.json";
+import type { Mode, Pose } from "./brain";
+import atlas from "./atlas.json";
 
-// Sprite renderer. Frames come from public/sprites/cat.png, cut from the
-// reference sheet by tools/slice_sheet.py. Each atlas cell has the cat
-// horizontally centred with its feet `footGap` px above the bottom edge.
-// The sheet's cats face left, so the sprite is mirrored when facing right.
+// Pixel-perfect sprite renderer. Frames come from public/sprites/cat.png, built
+// by tools/build_atlas.py from src/pet/animations.json. Every art pixel is drawn
+// as an S x S block of device pixels (S a whole number) with smoothing off, so
+// the pixel art stays crisp at any display scale. No stretching or rotation:
+// all motion comes from the frames themselves.
 //
-// On top of the frames this adds procedural motion: squash & stretch,
-// breathing, step bounce, lean, a springy pendulum swing when dragged,
-// a ground shadow that stays on the floor, dust, and effect particles.
+// Works in device pixels. The window's physical size equals the canvas size.
 
 const SPRITE_URL = "/sprites/cat.png";
-const BOX = 144; // window size, logical px (tauri.conf.json)
-const FOOT_X = BOX / 2;
-const FOOT_Y = BOX - 6; // footPad = 6 (main.ts)
-const SCALE = 0.85; // sheet px -> logical px
-const NATIVE_FACING = -1;
-const CAT_H = 100; // rough drawn height, logical px
-const DIZZY_IMPACT = 0.75; // matches HARD_LANDING in brain.ts
+/** Room under the feet for the contact shadow, logical px. */
+export const FOOT_PAD = 6;
+/** FOOT_PAD in whole device pixels, so the feet land exactly on a pixel row. */
+export const footPadPx = (scale: number) => Math.round(FOOT_PAD * scale);
 
-type FrameName = keyof typeof sheet.frames;
+export type AnimName = keyof typeof atlas.anims;
+type Side = { frames: number[][]; boxes: number[][] };
+type Anim = { fps: number; loop: boolean; speed?: number; right: Side; left: Side };
+const ANIMS = atlas.anims as Record<AnimName, Anim>;
+
+/** Ground speed of a walk-cycle animation, logical px/s, so the paws don't slide. */
+export function walkSpeed(name: AnimName, fps = ANIMS[name].fps): number {
+  return (ANIMS[name].speed ?? 0) * fps * atlas.pixel;
+}
+/** Seconds a one-shot animation takes. */
+export function animSecs(name: AnimName): number {
+  const a = ANIMS[name];
+  return a.right.frames.length / a.fps;
+}
+
+const CHASE_FPS = 14; // walk cycle played fast for running
+const TURN_SECS = 0.12;
+const DIZZY_IMPACT = 0.75; // matches HARD_LANDING in brain.ts
+const SLEEPS: AnimName[] = ["sleep1", "sleep2", "sleep3", "sleep4"];
 
 const HEART_BMP = [".X.X.", "XXXXX", ".XXX.", "..X.."];
-const Z_BMP = ["XXXXX", "...X.", "..X..", ".X...", "XXXXX"];
+const Z_BMP = ["XXXX", "..X.", ".X..", "XXXX"];
 
 interface Particle {
   kind: "heart" | "dust";
@@ -33,35 +47,32 @@ interface Particle {
   vy: number;
   age: number;
   life: number;
-  size: number;
 }
 
-/** Motion layered on a frame. Angles in radians. */
-interface Motion {
-  sx: number;
-  sy: number;
-  dx: number;
-  dy: number;
-  /** Lean in the sprite's own (left-facing) frame, around the body centre. */
-  lean: number;
+interface Shown {
+  anim: AnimName;
+  frame: number;
+  fps?: number;
 }
-
-const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
 
 export class Renderer {
   private ctx: CanvasRenderingContext2D;
   private img = new Image();
   private particles: Particle[] = [];
-  private nextBlink = 2 + Math.random() * 3;
-  private blinkLeft = 0;
-  private lastFacing: number | null = null;
-  private lastMode = "";
-  private turnLeft = 0;
-  private swing = 0; // pendulum angle while dragged (screen space)
-  private swingV = 0;
-  private dustTimer = 0;
-  private lastPose: Pose | null = null;
   private clock = 0;
+  private lastPose: Pose | null = null;
+  private lastMode: Mode | "" = "";
+  private prevMode: Mode | "" = ""; // mode before the current one
+  private lastFacing: number | null = null;
+  private turnLeft = 0;
+  private dustTimer = 0;
+  private sleepAnim: AnimName = "sleep1";
+  private shown: { anim: AnimName; frame: number; facing: number } | null = null;
+  // device-pixel layout
+  private dpr = 1;
+  private s = 4; // device px per art px
+  private footX = 0;
+  private footY = 0;
 
   constructor(private canvas: HTMLCanvasElement) {
     this.ctx = canvas.getContext("2d")!;
@@ -72,327 +83,213 @@ export class Renderer {
 
   private resize() {
     const dpr = window.devicePixelRatio || 1;
+    this.dpr = dpr;
     this.canvas.width = Math.round(window.innerWidth * dpr);
     this.canvas.height = Math.round(window.innerHeight * dpr);
+    this.s = Math.max(1, Math.round(atlas.pixel * dpr));
+    // Must match Pet.windowPos(): feet centred, footPadPx above the window bottom.
+    this.footX = Math.floor(this.canvas.width / 2);
+    this.footY = this.canvas.height - footPadPx(dpr);
   }
 
   spawnHearts(n = 3) {
     const p = this.lastPose;
-    const wx = p ? p.wx : 0;
-    const wy = p ? p.wy : 0;
+    if (!p) return;
+    const top = this.shown ? this.box(this.shown)[1] : 10;
+    const headY = p.wy - ((atlas.footY - top) * this.s) / this.dpr;
     for (let i = 0; i < n; i++) {
       this.particles.push({
         kind: "heart",
-        x: wx - 20 + Math.random() * 40,
-        y: wy - CAT_H - 4 - Math.random() * 8,
-        vx: (Math.random() - 0.5) * 18,
-        vy: -26 - Math.random() * 10,
+        x: p.wx + (i - (n - 1) / 2) * 12,
+        y: headY - 4,
+        vx: (Math.random() - 0.5) * 14,
+        vy: -28 - Math.random() * 8,
         age: -i * 0.12, // stagger
         life: 1.3,
-        size: 3,
       });
     }
   }
 
+  /** Is this point (device px, relative to the window) on the cat? Pixel-exact box test. */
+  hit(lx: number, ly: number): boolean {
+    if (!this.shown) return false;
+    const [x0, y0, x1, y1] = this.box(this.shown);
+    const ox = this.footX - atlas.footX * this.s;
+    const oy = this.footY - atlas.footY * this.s;
+    const m = this.s; // one art pixel of slack
+    return lx >= ox + x0 * this.s - m && lx < ox + x1 * this.s + m && ly >= oy + y0 * this.s - m && ly < oy + y1 * this.s;
+  }
+
   draw(p: Pose, dt: number) {
     this.clock += dt;
+    if (p.mode !== this.lastMode) {
+      this.prevMode = this.lastMode;
+      this.onEnter(p.mode);
+    }
     this.lastPose = p;
-    this.tickBlink(dt);
     this.tickTurn(p, dt);
-    this.tickSwing(p, dt);
     this.emitDust(p, dt);
     this.lastMode = p.mode;
 
     const ctx = this.ctx;
-    const dpr = window.devicePixelRatio || 1;
-    const k = this.canvas.width / dpr / BOX; // logical box -> css px
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-    ctx.setTransform(dpr * k, 0, 0, dpr * k, 0, 0);
+    ctx.imageSmoothingEnabled = false;
 
+    const shown = this.pick(p);
+    this.shown = { ...shown, facing: p.facing };
     this.shadow(p);
     this.drawParticles(p, dt, "dust");
-
-    if (this.img.complete && this.img.naturalWidth) {
-      const name = this.turnLeft > 0 ? "turnAround" : this.pick(p);
-      const [col, row] = sheet.frames[name];
-      const { cellW, cellH } = sheet;
-      const m = this.motion(p);
-      const w = cellW * SCALE;
-      const h = cellH * SCALE;
-
-      ctx.save();
-      ctx.translate(FOOT_X + m.dx, FOOT_Y + m.dy);
-      // pendulum swing hangs from the scruff, in screen space
-      if (this.swing !== 0) {
-        ctx.translate(0, -CAT_H);
-        ctx.rotate(this.swing);
-        ctx.translate(0, CAT_H);
-      }
-      ctx.scale(p.facing === NATIVE_FACING ? 1 : -1, 1);
-      if (m.lean !== 0) {
-        ctx.translate(0, -CAT_H * 0.45);
-        ctx.rotate(m.lean);
-        ctx.translate(0, CAT_H * 0.45);
-      }
-      ctx.scale(m.sx, m.sy);
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = "high";
-      ctx.drawImage(this.img, col * cellW, row * cellH, cellW, cellH, -w / 2, -h + sheet.footGap * SCALE, w, h);
-      ctx.restore();
-    }
-
+    if (this.img.complete && this.img.naturalWidth) this.blit(this.shown);
     if (p.mode === "sleep") this.zzz(p.facing);
     this.drawParticles(p, dt, "heart");
   }
 
-  // ---- frame selection ----------------------------------------------------
+  // ---- frames -------------------------------------------------------------
 
-  private pick(p: Pose): FrameName {
+  private side(anim: AnimName, facing: number): Side {
+    return facing > 0 ? ANIMS[anim].right : ANIMS[anim].left;
+  }
+
+  private box(s: { anim: AnimName; frame: number; facing: number }) {
+    return this.side(s.anim, s.facing).boxes[s.frame];
+  }
+
+  private blit(s: { anim: AnimName; frame: number; facing: number }) {
+    const [col, row] = this.side(s.anim, s.facing).frames[s.frame];
+    const c = atlas.cell;
+    const S = this.s;
+    const x = this.footX - atlas.footX * S;
+    const y = this.footY - atlas.footY * S;
+    this.ctx.drawImage(this.img, col * c, row * c, c, c, x, y, c * S, c * S);
+  }
+
+  /** Frame index of `anim` after `t` seconds. */
+  private at(anim: AnimName, t: number, fps = ANIMS[anim].fps): Shown {
+    const a = ANIMS[anim];
+    const n = a.right.frames.length;
+    const i = fps > 0 ? Math.floor(t * fps) : 0;
+    return { anim, frame: a.loop ? i % n : Math.min(i, n - 1) };
+  }
+
+  private onEnter(mode: Mode) {
+    if (mode === "sleep") {
+      // curl up from a loaf, otherwise any of the sleeping poses
+      this.sleepAnim = this.lastMode === "rest" ? "sleep2" : SLEEPS[Math.floor(Math.random() * SLEEPS.length)];
+    }
+  }
+
+  private pick(p: Pose): Shown {
     const t = p.t;
-    const blink = this.blinkLeft > 0;
-    const loop = (names: FrameName[], fps: number) => names[Math.floor(t * fps) % names.length];
-    const once = (names: FrameName[], each: number) => names[Math.min(names.length - 1, Math.floor(t / each))];
-    const stride = (names: FrameName[]) => names[Math.floor(p.walkPhase / (Math.PI / 2)) % 4];
-    // cursor direction in the sprite's own (left-facing) frame
-    const look = p.facing === NATIVE_FACING ? p.lookX : -p.lookX;
+    if (this.turnLeft > 0) return this.at("turn", 0);
+    const lying = this.prevMode === "sleep" || this.prevMode === "rest";
 
     switch (p.mode) {
       case "walk":
-        return stride(["walk1", "walk2", "walk3", "walk4"]);
-      case "sit":
-        if (blink) return "blink";
-        if (look < -0.35) return "lookLeft";
-        if (look > 0.35) return "lookRight";
-        return loop(["sit1", "sit2"], 0.6);
-      case "rest":
-        if (t > 8) return "rest4"; // settles all the way down
-        return blink ? "rest2" : loop(["rest1", "rest3"], 0.4);
-      case "sleep":
-        return loop(["sleep1", "sleep2", "sleep3", "sleep4"], 1.2);
-      case "wake":
-        return once(["stretch1", "stretch2", "yawn1", "yawn2"], 0.5);
-      case "happy":
-        return once(["happy1", "happy2", "excited1", "excited2"], 0.3);
-      case "groom":
-        return loop(["pet2", "pet1", "pet2", "shake"], 1.4);
-      case "held":
-        return "surprised1";
-      case "drag":
-        return loop(["surprised1", "surprised2"], 3);
-      case "fall":
-        return loop(["surprised2", "excited2"], 7); // flailing
-      case "jump":
-        if (t < 0.18) return "stretch1";
-        return p.vy < 0 ? "run2" : "run3";
-      case "land":
-        if (p.impact > DIZZY_IMPACT) return loop(["hurt1", "hurt2"], 3);
-        return "rest1";
-      case "alert":
-        return t < 0.25 ? "alert2" : loop(["alert1", "alert2"], 3);
-      case "stalk":
-        return "play2"; // crouched, butt up
+        return this.at("walk", t);
       case "chase":
-        return stride(["run1", "run2", "run3", "run4"]);
-      case "pounce":
-        return p.vy < 0 ? "run2" : "play1";
-      case "bat":
-        return loop(["play1", "play2"], 6);
-      default: // idle
-        if (blink) return "idle4";
-        return loop(["idle1", "idle2", "idle3", "idle2"], 3);
-    }
-  }
-
-  // ---- procedural motion ---------------------------------------------------
-
-  private motion(p: Pose): Motion {
-    const m: Motion = { sx: 1, sy: 1, dx: 0, dy: 0, lean: 0 };
-    const t = p.t;
-    const breathe = (amp: number, rate: number) => {
-      const b = Math.sin(this.clock * rate);
-      m.sy *= 1 + amp * b;
-      m.sx *= 1 - amp * 0.4 * b;
-    };
-    /** Decaying wobble after an impact: squash first, then a small overshoot. */
-    const settle = (amount: number, time: number) => {
-      const s = amount * Math.exp(-time * 9) * Math.cos(time * 22);
-      m.sy *= 1 - s;
-      m.sx *= 1 + s * 0.7;
-    };
-
-    switch (p.mode) {
+        return this.at("walk", t, CHASE_FPS);
       case "idle":
+        return this.at("stand", t);
       case "sit":
-        breathe(0.014, 2.4);
-        break;
+        return this.at("sit", t);
       case "rest":
-        breathe(0.018, 1.9);
-        break;
+        // eyes open, drowsy blinks, then dozing off
+        if (t > 8 || t % 4 > 3.7) return this.at("doze", t);
+        return this.at("loaf", t);
       case "sleep":
-        breathe(0.03, 1.3);
-        break;
-      case "groom":
-        breathe(0.01, 2.4);
-        m.lean = Math.sin(this.clock * 3) * 0.03;
-        break;
-      case "walk": {
-        // two small bounces per stride
-        m.dy = -Math.abs(Math.sin(p.walkPhase)) * 1.6;
-        m.lean = Math.sin(p.walkPhase) * 0.02;
-        break;
-      }
-      case "chase": {
-        const b = Math.abs(Math.sin(p.walkPhase));
-        m.dy = -b * 4;
-        m.sy = 0.96 + b * 0.08;
-        m.sx = 1.04 - b * 0.06;
-        m.lean = -0.1; // lean into the run
-        break;
-      }
-      case "stalk": {
-        const w = Math.sin(t * 22); // butt wiggle before the pounce
-        m.sx = 1 + 0.025 * w;
-        m.sy = 1 - 0.02 * w;
-        m.lean = 0.03 * w;
-        break;
-      }
-      case "pounce":
-      case "jump": {
-        if (p.mode === "jump" && t < 0.18) {
-          const c = t / 0.18; // crouch, loading the spring
-          m.sy = 1 - 0.12 * c;
-          m.sx = 1 + 0.08 * c;
-          break;
-        }
-        // stretch with speed, tilt along the arc (nose up rising, down falling)
-        const speed = Math.hypot(p.vx, p.vy);
-        const st = clamp(speed / 2500, 0, 0.14);
-        m.sy = 1 + st;
-        m.sx = 1 - st * 0.6;
-        m.lean = clamp(-p.vy / 1100, -0.45, 0.45);
-        break;
-      }
-      case "fall": {
-        const st = clamp(p.vy / 3000, 0, 0.12);
-        m.sy = 1 + st;
-        m.sx = 1 - st * 0.5;
-        m.lean = Math.sin(this.clock * 15) * 0.07; // flail
-        break;
-      }
-      case "land":
-        settle(0.08 + 0.18 * p.impact, t);
-        if (p.impact > DIZZY_IMPACT) m.lean = Math.sin(this.clock * 6) * 0.05; // wobbly
-        break;
-      case "bat":
-        settle(0.08, t);
-        m.lean = Math.sin(t * 18) * 0.05;
-        break;
-      case "alert":
-        settle(-0.1, t); // perk up: stretch tall, then settle
-        break;
-      case "happy":
-        if (t < 0.6) {
-          const hop = Math.abs(Math.sin(t * 10));
-          m.dy = -hop * 7;
-          m.sy = 0.94 + hop * 0.1;
-          m.sx = 1.04 - hop * 0.06;
-        } else settle(0.05, t - 0.6);
-        break;
+        return this.at(this.sleepAnim, t);
       case "wake":
-        breathe(0.02, 3);
-        break;
+        return this.at(lying ? "yawnLie" : "yawn", t);
+      case "groom":
+        return this.at(lying ? "washLie" : "wash", t);
+      case "sniff":
+        return this.at("sniff", t);
+      case "scratch":
+        return this.at("scratch", t);
+      case "meow":
+      case "happy":
+        return this.at("meow", t);
       case "held":
-        m.sy = 1.06; // scooped up: a little stretched
-        m.sx = 0.96;
-        break;
+        return this.at("alert", t);
       case "drag":
-        m.sy = 1.08 + Math.min(0.06, Math.abs(p.vy) / 4000);
-        m.sx = 0.94;
-        break;
+        return this.at("dangle", t);
+      case "fall":
+        return this.at("sprawl", t);
+      case "jump":
+        return t < 0.18 ? this.at("crouch", t) : this.at("leap", t);
+      case "land":
+        if (p.impact > DIZZY_IMPACT) return this.at("hiss", t); // grumpy after a hard landing
+        return this.at("crouch", t);
+      case "alert":
+        return this.at("alert", t);
+      case "stalk":
+        return this.at("crouch", t);
+      case "pounce":
+        return this.at("leap", t);
+      case "bat":
+        return this.at("swat", t);
     }
-    return m;
   }
 
-  /** Spring that makes a dragged cat swing behind the cursor. */
-  private tickSwing(p: Pose, dt: number) {
-    const dragging = p.mode === "drag" || p.mode === "held";
-    const target = dragging ? clamp(p.vx * 0.0016, -0.5, 0.5) : 0; // capped so it stays inside the window
-    const sub = 4; // substeps keep the spring stable at low frame rates
-    for (let i = 0; i < sub; i++) {
-      const h = dt / sub;
-      const acc = (target - this.swing) * 90 - this.swingV * (dragging ? 7 : 14);
-      this.swingV += acc * h;
-      this.swing += this.swingV * h;
-    }
-    if (!dragging && Math.abs(this.swing) < 0.002 && Math.abs(this.swingV) < 0.01) this.swing = this.swingV = 0;
-  }
-
-  /** Brief back-view frame when the pet turns around. */
+  /** Brief front-facing frame when the cat turns around. */
   private tickTurn(p: Pose, dt: number) {
     if (this.turnLeft > 0) this.turnLeft -= dt;
     const turnable = p.mode === "walk" || p.mode === "idle" || p.mode === "sit";
-    if (this.lastFacing !== null && p.facing !== this.lastFacing && turnable) this.turnLeft = 0.16;
+    if (this.lastFacing !== null && p.facing !== this.lastFacing && turnable) this.turnLeft = TURN_SECS;
     this.lastFacing = p.facing;
   }
 
-  private tickBlink(dt: number) {
-    if (this.blinkLeft > 0) {
-      this.blinkLeft -= dt;
-      return;
-    }
-    this.nextBlink -= dt;
-    if (this.nextBlink <= 0) {
-      this.blinkLeft = 0.14;
-      this.nextBlink = 2.5 + Math.random() * 4;
-    }
-  }
+  // ---- effects (all on the art-pixel grid) ----------------------------------
 
-  // ---- effects ------------------------------------------------------------
-
-  /** Ground shadow: stays on the floor during hops and shrinks with height. */
+  /** Flat dark contact shadow just under the feet; shrinks as the cat leaves the ground. */
   private shadow(p: Pose) {
-    const airborne = p.mode === "fall" || p.mode === "held" || p.mode === "drag";
-    if (airborne || p.lift > 90) return;
-    const k = 1 / (1 + p.lift / 45);
+    if (p.mode === "fall" || p.mode === "held" || p.mode === "drag" || !this.shown) return;
+    const S = this.s;
+    const lift = Math.round((p.lift * this.dpr) / S); // art px above the ground
+    if (lift > 24) return;
+    const [x0, , x1] = this.box(this.shown);
+    const shrink = Math.min(4, Math.floor(lift / 5));
+    const l = x0 + 1 + shrink;
+    const r = x1 - 1 - shrink;
+    if (r - l < 2) return;
+    const ox = this.footX - atlas.footX * S;
+    const y = this.footY + lift * S;
     const ctx = this.ctx;
-    ctx.fillStyle = `rgba(200, 140, 130, ${0.35 * k})`;
-    ctx.beginPath();
-    ctx.ellipse(FOOT_X, FOOT_Y + 1 + p.lift, 42 * k, 4.5 * k, 0, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.fillStyle = "rgba(20, 12, 10, 0.22)";
+    ctx.fillRect(ox + (l + 1) * S, y, (r - l - 2) * S, S); // rounded ends: inner row...
+    ctx.fillRect(ox + l * S, y, (r - l) * S, Math.max(1, Math.round(S / 2))); // ...over a wider half row
   }
 
-  private puff(x: number, y: number, vx: number, vy: number, size: number) {
-    this.particles.push({ kind: "dust", x, y, vx, vy, age: 0, life: 0.45 + Math.random() * 0.25, size });
+  private puff(x: number, y: number, vx: number, vy: number) {
+    this.particles.push({ kind: "dust", x, y, vx, vy, age: 0, life: 0.4 + Math.random() * 0.2 });
   }
 
   private emitDust(p: Pose, dt: number) {
     const entered = p.mode !== this.lastMode;
-    // landing: a ring of puffs, bigger for harder landings
     if (entered && p.mode === "land") {
-      const n = 3 + Math.round(p.impact * 5);
+      const n = 2 + Math.round(p.impact * 4);
       for (let i = 0; i < n; i++) {
         const side = i % 2 ? 1 : -1;
-        this.puff(p.wx + side * (14 + Math.random() * 16), p.wy - 1, side * (30 + Math.random() * 50 + p.impact * 40), -8 - Math.random() * 14, 2 + Math.round(Math.random() + p.impact));
+        this.puff(p.wx + side * (10 + Math.random() * 12), p.wy - 2, side * (30 + Math.random() * 40 + p.impact * 40), -10 - Math.random() * 10);
       }
     }
-    if (entered && p.mode === "bat") for (let i = 0; i < 3; i++) this.puff(p.wx + (Math.random() - 0.5) * 30, p.wy - 1, (Math.random() - 0.5) * 60, -10, 2);
-    // take-off kick
     if ((p.mode === "jump" && this.lastMode === "jump" && p.t >= 0.18 && p.t - dt < 0.18) || (entered && p.mode === "pounce")) {
-      for (let i = 0; i < 3; i++) this.puff(p.wx - p.facing * 10, p.wy - 1, -p.facing * (40 + Math.random() * 40), -6 - Math.random() * 10, 2);
+      for (let i = 0; i < 2; i++) this.puff(p.wx - p.facing * 8, p.wy - 2, -p.facing * (40 + Math.random() * 30), -8);
     }
-    // running: kicked up behind the feet
     if (p.mode === "chase") {
       this.dustTimer -= dt;
       if (this.dustTimer <= 0) {
-        this.dustTimer = 0.09;
-        this.puff(p.wx - p.facing * 18, p.wy - 1, -p.facing * (25 + Math.random() * 30), -5 - Math.random() * 12, 2);
+        this.dustTimer = 0.12;
+        this.puff(p.wx - p.facing * 14, p.wy - 2, -p.facing * (25 + Math.random() * 25), -6 - Math.random() * 8);
       }
     }
   }
 
   private drawParticles(p: Pose, dt: number, kind: Particle["kind"]) {
     const ctx = this.ctx;
+    const S = this.s;
+    const half = Math.max(1, Math.round(S / 2));
     for (const q of this.particles) {
       if (q.kind !== kind) continue;
       q.age += dt;
@@ -400,46 +297,58 @@ export class Renderer {
       q.x += q.vx * dt;
       q.y += q.vy * dt;
       const u = q.age / q.life;
-      // world -> window
-      const x = q.x - p.wx + FOOT_X;
-      const y = q.y - p.wy + FOOT_Y;
+      // world (logical) -> canvas (device), snapped to the art grid
+      const x = this.snap(this.footX + (q.x - p.wx) * this.dpr);
+      const y = this.snap(this.footY + (q.y - p.wy) * this.dpr);
       if (kind === "dust") {
         q.vx *= Math.exp(-dt * 4);
         q.vy += 20 * dt;
-        const sz = q.size * (1 + u * 1.2);
-        ctx.globalAlpha = 0.55 * (1 - u);
-        ctx.fillStyle = "#e9d6c4";
-        ctx.fillRect(Math.round(x - sz), Math.round(y - sz), Math.round(sz * 2), Math.round(sz * 2));
+        ctx.globalAlpha = 0.6 * (1 - u);
+        ctx.fillStyle = "#e8dccb";
+        const sz = u < 0.5 ? S : half;
+        ctx.fillRect(x, y, sz, sz);
       } else {
-        // heart: pops in, wobbles as it rises, fades out
-        const pop = Math.min(1, q.age / 0.15);
-        const px = Math.max(1, Math.round(q.size * (0.6 + 0.4 * pop)));
-        const wob = Math.sin(q.age * 9) * 3;
+        const wob = Math.round(Math.sin(q.age * 9)) * half;
         ctx.globalAlpha = Math.min(1, (1 - u) * 3);
-        this.bitmapAt(HEART_BMP, x + wob - 2.5 * px, y, px, "#ef4f6a");
+        this.bitmapAt(HEART_BMP, x + wob - 2 * half, y, half, "#ef4f6a");
       }
     }
     ctx.globalAlpha = 1;
     this.particles = this.particles.filter((q) => q.age < q.life);
   }
 
+  /** Snap a device x/y onto the cat's art-pixel grid. */
+  private snap(v: number) {
+    const S = this.s;
+    return Math.round(v / S) * S;
+  }
+
   private bitmapAt(rows: string[], x0: number, y0: number, px: number, color: string) {
     const ctx = this.ctx;
     ctx.fillStyle = color;
     rows.forEach((row, y) => {
-      for (let x = 0; x < row.length; x++) if (row[x] === "X") ctx.fillRect(Math.round(x0) + x * px, Math.round(y0) + y * px, px, px);
+      for (let x = 0; x < row.length; x++) if (row[x] === "X") ctx.fillRect(x0 + x * px, y0 + y * px, px, px);
     });
   }
 
   private zzz(facing: number) {
-    const ctx = this.ctx;
+    const S = this.s;
+    const half = Math.max(1, Math.round(S / 2));
+    const top = this.shown ? this.box(this.shown)[1] : 16;
+    const ox = this.footX - atlas.footX * S;
+    const headY = this.footY - (atlas.footY - top) * S;
     for (let i = 0; i < 3; i++) {
       const u = (this.clock * 0.35 + i / 3) % 1;
-      const side = facing === NATIVE_FACING ? 1 : -1;
-      const x = FOOT_X + side * (34 + u * 12) - (side < 0 ? 10 : 0) + Math.sin(u * 7 + i) * 2;
-      ctx.globalAlpha = Math.sin(u * Math.PI);
-      this.bitmapAt(Z_BMP, x, 84 - u * 72, 2 + Math.round(u), "#3d3f78");
+      const side = facing > 0 ? 1 : -1; // drift up from the head end
+      const ax = side > 0 ? atlas.footX + 6 : atlas.footX - 10;
+      const x = ox + Math.round(ax + side * u * 5 + Math.sin(u * 7 + i)) * S;
+      const y = headY - Math.round(u * 16) * S;
+      const px = u > 0.5 ? S : half;
+      this.ctx.globalAlpha = Math.sin(u * Math.PI) * 0.8;
+      this.bitmapAt(Z_BMP, x + half, y + half, px, "#3d3f78"); // drop shadow keeps it legible anywhere
+      this.ctx.globalAlpha = Math.sin(u * Math.PI);
+      this.bitmapAt(Z_BMP, x, y, px, "#f4f1ff");
     }
-    ctx.globalAlpha = 1;
+    this.ctx.globalAlpha = 1;
   }
 }

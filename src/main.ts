@@ -2,11 +2,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, PhysicalPosition } from "@tauri-apps/api/window";
 import { Pet } from "./pet/brain";
-import { Renderer } from "./pet/render";
+import { Renderer, footPadPx } from "./pet/render";
 import type { Cursor, Env } from "./pet/types";
 
 const ENV_POLL_MS = 200;
-const FOOT_PAD = 6; // logical px between feet and window bottom (matches render.ts)
+const FPS = 60;
+/** Calm poses only breathe; a lower rate looks identical and halves the work. */
+const CALM_FPS = 30;
+const CALM: ReadonlySet<string> = new Set(["sleep", "rest"]);
 
 async function main() {
   const win = getCurrentWindow();
@@ -19,10 +22,11 @@ async function main() {
   let env = await invoke<Env>("get_env");
   let cursor = await invoke<Cursor>("get_cursor");
 
+  const footPad = footPadPx(scale);
   const pet = new Pet(
-    { scale, width: size.width, height: size.height, footPad: FOOT_PAD * scale },
+    { scale, width: size.width, height: size.height, footPad },
     start.x + size.width / 2,
-    start.y + size.height - FOOT_PAD * scale,
+    start.y + size.height - footPad,
   );
 
   canvas.addEventListener("mousedown", (e) => {
@@ -40,6 +44,10 @@ async function main() {
   let last = performance.now();
 
   const frame = (now: number) => {
+    requestAnimationFrame(frame);
+    // Cap the rate (high-refresh monitors would otherwise run 120-240 fps).
+    const fps = CALM.has(pet.mode) ? CALM_FPS : FPS;
+    if (now - last < 1000 / fps - 2) return;
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
 
@@ -63,7 +71,8 @@ async function main() {
     }
 
     // Click-through everywhere except the pet's body.
-    const ignore = !(pet.hitTest(cursor) || pet.mode === "held" || pet.mode === "drag");
+    const onCat = renderer.hit(cursor.x - pos.x, cursor.y - pos.y);
+    const ignore = !(onCat || pet.mode === "held" || pet.mode === "drag");
     if (ignore !== ignoring) {
       ignoring = ignore;
       win.setIgnoreCursorEvents(ignore);
@@ -73,7 +82,6 @@ async function main() {
       if (ev === "hearts") renderer.spawnHearts();
     }
     renderer.draw(pet.pose(), dt);
-    requestAnimationFrame(frame);
   };
   requestAnimationFrame(frame);
 }

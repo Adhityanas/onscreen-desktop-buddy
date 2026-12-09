@@ -20,7 +20,7 @@ Target OS: Windows.
 ## Dev
 - Run: `npm run tauri dev` · Rust tests: `cargo test` in `src-tauri/` · Frontend check: `npm run build`
 - Toolchain: Rust (rustup, MSVC) + VS 2022 Build Tools C++ workload; cargo lives in `%USERPROFILE%\.cargo\bin`
-- Art: reference sheet `assets/source/cat-sheet.png` → `python -I tools/slice_sheet.py` → atlas `public/sprites/cat.png` + `src/pet/sprites.json`. Re-run after editing the sheet; mode→frame mapping is `pick()` in `src/pet/render.ts`
+- Art: pixel-art pack in `Free pack/` (gitignored, licence) → `src/pet/animations.json` (rows/frames/fps per animation) → `python -I tools/build_atlas.py` → `public/sprites/cat.png` + `src/pet/atlas.json`. Mode→animation mapping is `pick()` in `src/pet/render.ts`; drawn pixel-perfect (whole device px per art px, no smoothing/stretching)
 - Layout: `src/pet/brain.ts` behaviour/physics, `src/pet/render.ts` sprite renderer, `src-tauri/src/desktop.rs` Win32 queries (monitors, window ledges, cursor, idle time), `src-tauri/src/main.rs` hotkey + tray
 - Coordinates are physical pixels end to end
 

@@ -23,3 +23,6 @@ Thumbs.db
 # Secrets (future phases: API keys)
 .env
 .env.*
+
+# Third-party art pack: kept local (licence); only the built atlas is committed
+Free pack/

@@ -1,4 +1,5 @@
 import type { Cursor, Env, Ledge, Rect } from "./types";
+import { animSecs, walkSpeed } from "./render";
 
 // Behaviour + physics. Works in physical screen pixels; `x,y` is the point
 // between the pet's feet. Tunables below are in logical px and get multiplied
@@ -18,6 +19,9 @@ export type Mode =
   | "happy"
   | "groom"
   | "rest"
+  | "sniff" // nose to the ground
+  | "scratch" // itch behind the ear
+  | "meow"
   // playing with the cursor
   | "alert" // noticed it
   | "stalk" // crouched, butt wiggling
@@ -27,8 +31,9 @@ export type Mode =
 
 const GRAVITY = 2600;
 const MAX_FALL = 2200;
-const WALK_SPEED = 38;
-/** Gait cycles (radians) per second; tuned to WALK_SPEED so feet don't slide. */
+/** From the walk cycle's own stride (animations.json), so the paws don't slide. */
+const WALK_SPEED = walkSpeed("walk");
+/** Gait cycles (radians) per second, for anything that wants the stride phase. */
 const STRIDE_RATE = 9;
 const SLEEP_AFTER_MS = 60_000; // user idle this long -> pet falls asleep
 const WAKE_IF_IDLE_UNDER_MS = 1500;
@@ -37,9 +42,10 @@ const NEAR_CURSOR = 260;
 
 const GROUNDED: ReadonlySet<Mode> = new Set([
   "land", "idle", "walk", "sit", "sleep", "wake", "happy", "groom", "rest", "alert", "stalk", "chase", "bat",
+  "sniff", "scratch", "meow",
 ]);
-const WAKE_SECS = 2.0; // stretch + yawn
-const HAPPY_SECS = 1.2;
+const WAKE_SECS = animSecs("yawn") + 0.3; // a big yawn
+const HAPPY_SECS = animSecs("meow") + 0.3;
 const JUMP_CROUCH = 0.18;
 const HARD_LANDING = 0.75; // impact above this -> dizzy for a moment
 const DIZZY_SECS = 1.3;
@@ -47,14 +53,14 @@ const THROW_MAX = 1400; // cap on release speed, logical px/s
 const AIR_DRAG = 1.2; // horizontal slow-down while airborne, per second
 
 // Playing with the cursor: wiggle it near the pet to start.
-const PLAYABLE: ReadonlySet<Mode> = new Set(["idle", "sit", "rest", "walk", "groom", "land"]);
+const PLAYABLE: ReadonlySet<Mode> = new Set(["idle", "sit", "rest", "walk", "groom", "land", "sniff", "scratch", "meow"]);
 const PLAY_RANGE_X = 340; // cursor this close sideways...
 const PLAY_RANGE_UP = 260; // ...and no higher than this above its feet
 const PLAY_RANGE_DOWN = 60;
 const WIGGLE_SPEED = 380; // cursor speed (logical px/s) that counts as teasing
 const WIGGLE_TO_START = 0.35; // seconds of teasing before it notices
 const BORED_AFTER_STILL = 1.8; // cursor still this long -> loses interest
-const RUN_SPEED = 150;
+const RUN_SPEED = walkSpeed("walk", 14); // walk cycle at chase speed (CHASE_FPS in render.ts)
 const RUN_STRIDE_RATE = 16;
 const POUNCE_RANGE = 100; // closer than this: pounce instead of chase
 const POUNCE_SECS = 0.42;
@@ -229,16 +235,6 @@ export class Pet {
     };
   }
 
-  /** Is the cursor over the pet's body (so the window should take clicks)? */
-  hitTest(c: Cursor) {
-    const p = this.windowPos();
-    const lx = (c.x - p.x) / this.s;
-    const ly = (c.y - p.y) / this.s;
-    const logicalW = this.m.width / this.s;
-    const logicalH = this.m.height / this.s;
-    return lx >= logicalW * 0.15 && lx <= logicalW * 0.85 && ly >= logicalH * 0.25 && ly <= logicalH - 2;
-  }
-
   pose(): Pose {
     return {
       mode: this.mode,
@@ -267,11 +263,14 @@ export class Pet {
   private decide(env: Env) {
     if (env.idle_ms > SLEEP_AFTER_MS) return this.set("sleep");
     const r = Math.random();
-    if (r < 0.3 && this.tryJump(env)) return;
-    if (r < 0.62) return this.startWalk(env);
-    if (r < 0.72) return this.set("sit", rand(4, 10));
-    if (r < 0.8) return this.set("groom", rand(4.5, 7)); // wash up
-    if (r < 0.86) return this.set("rest", rand(6, 14)); // lie down a while
+    if (r < 0.25 && this.tryJump(env)) return;
+    if (r < 0.55) return this.startWalk(env);
+    if (r < 0.64) return this.set("sit", rand(4, 10));
+    if (r < 0.7) return this.set("groom", rand(4.5, 7)); // wash up
+    if (r < 0.75) return this.set("sniff", rand(2, 4)); // something interesting on the ground
+    if (r < 0.79) return this.set("scratch", animSecs("scratch") * 2); // itch
+    if (r < 0.82) return this.set("meow", animSecs("meow") + 0.2);
+    if (r < 0.87) return this.set("rest", rand(6, 14)); // lie down a while
     if (r < 0.9) return this.set("sleep", rand(15, 40)); // catnap
     this.set("idle", rand(1.5, 4));
   }
