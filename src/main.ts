@@ -6,9 +6,12 @@ import { Renderer, footPadPx } from "./pet/render";
 import { config } from "./pet/config";
 import type { Cursor, Env } from "./pet/types";
 
-const { fps: FPS, calmFps: CALM_FPS, envPollMs: ENV_POLL_MS } = config.loop;
-/** Calm poses only breathe; a lower rate looks identical and halves the work. */
-const CALM: ReadonlySet<string> = new Set(["sleep", "rest"]);
+const { fps: FPS, calmFps: CALM_FPS, sleepFps: SLEEP_FPS, envPollMs: ENV_POLL_MS } = config.loop;
+/** Calm poses barely change; a lower rate looks identical and saves work. */
+const CALM: ReadonlySet<string> = new Set(["rest"]);
+/** Cursor closer than this (logical px) is polled every frame; covers hover, play range and look distance. */
+const NEAR_CURSOR = 450;
+const FAR_CURSOR_POLL_MS = 100;
 
 async function main() {
   const win = getCurrentWindow();
@@ -47,8 +50,10 @@ async function main() {
   });
   await listen<boolean>("pause", (e) => (pet.paused = e.payload));
 
-  // Cursor every frame (drag needs it smooth); window layout a few times a second.
+  // Cursor every frame while it's near the cat (hover, play and drag need it smooth),
+  // a few times a second otherwise; window layout a few times a second.
   let cursorInFlight = false;
+  let lastCursorAt = 0;
   let lastEnvAt = 0;
   let lastPos = { x: NaN, y: NaN };
   let ignoring: boolean | null = null;
@@ -57,13 +62,16 @@ async function main() {
     requestAnimationFrame(frame);
     if (hidden) return;
     // Cap the rate (high-refresh monitors would otherwise run 120-240 fps).
-    const fps = CALM.has(pet.mode) ? CALM_FPS : FPS;
+    const fps = pet.mode === "sleep" ? SLEEP_FPS : CALM.has(pet.mode) ? CALM_FPS : FPS;
     if (now - last < 1000 / fps - 2) return;
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
 
-    if (!cursorInFlight) {
+    const near =
+      pet.mode === "held" || pet.mode === "drag" || Math.hypot(cursor.x - pet.x, cursor.y - pet.y) < NEAR_CURSOR * scale;
+    if (!cursorInFlight && (near || now - lastCursorAt > FAR_CURSOR_POLL_MS)) {
       cursorInFlight = true;
+      lastCursorAt = now;
       invoke<Cursor>("get_cursor")
         .then((c) => (cursor = c))
         .finally(() => (cursorInFlight = false));

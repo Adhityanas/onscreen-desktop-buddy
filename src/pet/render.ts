@@ -38,7 +38,7 @@ const DIZZY_IMPACT = config.physics.hardLanding;
 const SLEEPS: AnimName[] = ["sleep1", "sleep2", "sleep3", "sleep4"];
 
 const HEART_BMP = [".X.X.", "XXXXX", ".XXX.", "..X.."];
-const Z_BMP = ["XXXX", "..X.", ".X..", "XXXX"];
+const Z_BMP = ["XXXXX", "...XX", "..XX.", ".XX..", "XXXXX"]; // thick diagonal so it reads as a Z when small
 
 interface Particle {
   kind: "heart" | "dust" | "spark";
@@ -70,6 +70,7 @@ export class Renderer {
   private dustTimer = 0;
   private sleepAnim: AnimName = "sleep1";
   private shown: { anim: AnimName; frame: number; facing: number } | null = null;
+  private lastSig = ""; // what's on the canvas now, to skip identical redraws
   // device-pixel layout
   private dpr = 1;
   private s = 4; // device px per art px
@@ -89,6 +90,7 @@ export class Renderer {
     this.canvas.width = Math.round(window.innerWidth * dpr);
     this.canvas.height = Math.round(window.innerHeight * dpr);
     this.s = Math.max(1, Math.round(atlas.pixel * dpr));
+    this.lastSig = ""; // resizing wiped the canvas
     // Must match Pet.windowPos(): feet centred, footPadPx above the window bottom.
     this.footX = Math.floor(this.canvas.width / 2);
     this.footY = this.canvas.height - footPadPx(dpr);
@@ -117,6 +119,7 @@ export class Renderer {
     this.ctx.setTransform(1, 0, 0, 1, 0, 0);
     this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
     this.particles = [];
+    this.lastSig = ""; // force a full draw when it comes back
   }
 
   /** Summon entrance: a ring of sparkles bursting out around the cat. */
@@ -150,16 +153,23 @@ export class Renderer {
     this.emitDust(p, dt);
     this.lastMode = p.mode;
 
+    const shown = this.pick(p);
+    this.shown = { ...shown, facing: p.facing };
+
+    // Nothing moved on the canvas (a still pose, no effects)? Skip the redraw:
+    // the window moving doesn't need one, and it saves the GPU compositing.
+    const loaded = this.img.complete && this.img.naturalWidth > 0;
+    const sig = `${shown.anim}/${shown.frame}/${p.facing}/${Math.round(p.lift)}/${p.mode === "fall" || p.mode === "held" || p.mode === "drag"}`;
+    if (loaded && sig === this.lastSig && this.particles.length === 0 && p.mode !== "sleep") return;
+    this.lastSig = loaded ? sig : "";
+
     const ctx = this.ctx;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
     ctx.imageSmoothingEnabled = false;
-
-    const shown = this.pick(p);
-    this.shown = { ...shown, facing: p.facing };
     this.shadow(p);
     this.drawParticles(p, dt, "dust");
-    if (this.img.complete && this.img.naturalWidth) this.blit(this.shown);
+    if (loaded) this.blit(this.shown);
     if (p.mode === "sleep") this.zzz(p.facing);
     this.drawParticles(p, dt, "heart");
     this.drawParticles(p, dt, "spark");

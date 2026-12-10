@@ -77,7 +77,8 @@ export const config = {
   /** Rendering loop. */
   loop: {
     fps: 60,
-    calmFps: 30, // while sleeping/resting: looks identical, half the work
+    calmFps: 30, // while resting: looks identical, half the work
+    sleepFps: 12, // asleep only the Zzz drift, in whole art pixels: 12 fps looks the same
     envPollMs: 200, // how often window ledges / idle time are refreshed
   },
 } as const;
