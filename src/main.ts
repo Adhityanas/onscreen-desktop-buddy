@@ -3,12 +3,11 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, PhysicalPosition } from "@tauri-apps/api/window";
 import { Pet } from "./pet/brain";
 import { Renderer, footPadPx } from "./pet/render";
+import { config } from "./pet/config";
 import type { Cursor, Env } from "./pet/types";
 
-const ENV_POLL_MS = 200;
-const FPS = 60;
+const { fps: FPS, calmFps: CALM_FPS, envPollMs: ENV_POLL_MS } = config.loop;
 /** Calm poses only breathe; a lower rate looks identical and halves the work. */
-const CALM_FPS = 30;
 const CALM: ReadonlySet<string> = new Set(["sleep", "rest"]);
 
 async function main() {
@@ -34,17 +33,29 @@ async function main() {
   });
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
-  await listen<Cursor>("summon", (e) => pet.summon(e.payload));
+  let last = performance.now();
+  // Hidden: blank the canvas (so summoning never flashes a stale frame) and stop working.
+  let hidden = false;
+  await listen("hidden", () => {
+    hidden = true;
+    renderer.clear();
+  });
+  await listen<Cursor>("summon", (e) => {
+    hidden = false;
+    last = performance.now(); // no giant dt after a long hide
+    pet.summon(e.payload);
+  });
+  await listen<boolean>("pause", (e) => (pet.paused = e.payload));
 
   // Cursor every frame (drag needs it smooth); window layout a few times a second.
   let cursorInFlight = false;
   let lastEnvAt = 0;
   let lastPos = { x: NaN, y: NaN };
   let ignoring: boolean | null = null;
-  let last = performance.now();
 
   const frame = (now: number) => {
     requestAnimationFrame(frame);
+    if (hidden) return;
     // Cap the rate (high-refresh monitors would otherwise run 120-240 fps).
     const fps = CALM.has(pet.mode) ? CALM_FPS : FPS;
     if (now - last < 1000 / fps - 2) return;
@@ -80,6 +91,7 @@ async function main() {
 
     for (const ev of pet.events.splice(0)) {
       if (ev === "hearts") renderer.spawnHearts();
+      if (ev === "poof") renderer.spawnPoof(pet.pose()); // at the new spot, not last frame's
     }
     renderer.draw(pet.pose(), dt);
   };

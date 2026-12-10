@@ -21,8 +21,8 @@ A little pixel-art cat that lives on your Windows desktop. It wanders along the 
 
 | Action | How |
 | --- | --- |
-| Hide / summon the pet | **Ctrl + Alt + P** (summons it at the cursor) |
-| Tray menu | Tray icon → *Hide / Summon*, *Quit* |
+| Hide / summon the pet | **Ctrl + Alt + P** (it pops in with a sparkle just above the cursor, drops, and says hello) |
+| Tray menu | Tray icon → *Hide / Summon*, *Pause wandering* (stays put but still alive), *Launch on startup* (off by default), *Settings* (coming soon), *Quit* |
 | Pet it | Click the cat |
 | Move it | Drag the cat, release to drop or throw |
 | Play | Wiggle the mouse near the cat |
@@ -79,18 +79,19 @@ To switch coat, point `sheet` at another colour variant of the pack (e.g. `Free 
 ```
 src/
   main.ts            game loop: polls cursor/windows, moves the window, toggles click-through
-  pet/brain.ts       behaviour state machine + physics (tunables at the top of the file)
-  pet/render.ts      sprite-sheet renderer and effects
-src-tauri/src/
-  main.rs            app setup, global hotkey, tray icon
-  desktop.rs         Win32 queries: monitors, window ledges, cursor, idle time
+  pet/config.ts      every behaviour tunable (chances, timers, physics, ranges)
+  pet/brain.ts       behaviour state machine + physics
+  pet/render.ts      pixel-perfect sprite renderer and effects
   pet/animations.json animation definitions (source of truth for the art)
   pet/atlas.json     generated frame index
+src-tauri/src/
+  main.rs            app setup, global hotkey, tray menu, launch on startup
+  desktop.rs         Win32 queries: monitors, window ledges, cursor, idle time
 tools/build_atlas.py sprite pack + animations.json → atlas
 public/sprites/      generated atlas
 ```
 
-Behaviour tuning (speeds, timers, ranges) lives in the constants at the top of `src/pet/brain.ts`.
+Behaviour tuning lives in one file, `src/pet/config.ts`: how often it does each thing, timers (falls asleep after 60 s of no input), physics, play and jump ranges, and the frame rate. Art settings (frames, fps, size) are in `src/pet/animations.json`.
 
 ## Roadmap
 

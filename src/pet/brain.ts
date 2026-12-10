@@ -1,9 +1,10 @@
 import type { Cursor, Env, Ledge, Rect } from "./types";
 import { animSecs, walkSpeed } from "./render";
+import { config, type Range } from "./config";
 
 // Behaviour + physics. Works in physical screen pixels; `x,y` is the point
-// between the pet's feet. Tunables below are in logical px and get multiplied
-// by the display scale.
+// between the pet's feet. All tunables are in config.ts (logical px, multiplied
+// by the display scale here).
 
 export type Mode =
   | "fall"
@@ -29,41 +30,26 @@ export type Mode =
   | "pounce" // leaping at it
   | "bat"; // swatting after landing
 
-const GRAVITY = 2600;
-const MAX_FALL = 2200;
+const { physics, sleep, wander, jump: JUMP, cursor: CURSOR, play: PLAY } = config;
+
 /** From the walk cycle's own stride (animations.json), so the paws don't slide. */
 const WALK_SPEED = walkSpeed("walk");
+const RUN_SPEED = walkSpeed("walk", PLAY.chaseFps);
 /** Gait cycles (radians) per second, for anything that wants the stride phase. */
 const STRIDE_RATE = 9;
-const SLEEP_AFTER_MS = 60_000; // user idle this long -> pet falls asleep
-const WAKE_IF_IDLE_UNDER_MS = 1500;
-const DRAG_THRESHOLD = 6;
-const NEAR_CURSOR = 260;
+const RUN_STRIDE_RATE = 16;
 
 const GROUNDED: ReadonlySet<Mode> = new Set([
   "land", "idle", "walk", "sit", "sleep", "wake", "happy", "groom", "rest", "alert", "stalk", "chase", "bat",
   "sniff", "scratch", "meow",
 ]);
+// Calm modes it can start on its own; the only ones allowed while wandering is paused.
+const PLAYABLE: ReadonlySet<Mode> = new Set(["idle", "sit", "rest", "walk", "groom", "land", "sniff", "scratch", "meow"]);
 const WAKE_SECS = animSecs("yawn") + 0.3; // a big yawn
 const HAPPY_SECS = animSecs("meow") + 0.3;
-const JUMP_CROUCH = 0.18;
-const HARD_LANDING = 0.75; // impact above this -> dizzy for a moment
-const DIZZY_SECS = 1.3;
-const THROW_MAX = 1400; // cap on release speed, logical px/s
-const AIR_DRAG = 1.2; // horizontal slow-down while airborne, per second
 
-// Playing with the cursor: wiggle it near the pet to start.
-const PLAYABLE: ReadonlySet<Mode> = new Set(["idle", "sit", "rest", "walk", "groom", "land", "sniff", "scratch", "meow"]);
-const PLAY_RANGE_X = 340; // cursor this close sideways...
-const PLAY_RANGE_UP = 260; // ...and no higher than this above its feet
-const PLAY_RANGE_DOWN = 60;
-const WIGGLE_SPEED = 380; // cursor speed (logical px/s) that counts as teasing
-const WIGGLE_TO_START = 0.35; // seconds of teasing before it notices
-const BORED_AFTER_STILL = 1.8; // cursor still this long -> loses interest
-const RUN_SPEED = walkSpeed("walk", 14); // walk cycle at chase speed (CHASE_FPS in render.ts)
-const RUN_STRIDE_RATE = 16;
-const POUNCE_RANGE = 100; // closer than this: pounce instead of chase
-const POUNCE_SECS = 0.42;
+type Choice = keyof typeof wander.weights;
+const STAY_PUT: ReadonlySet<Choice> = new Set(["sit", "groom", "sniff", "scratch", "meow", "rest", "nap", "idle"]);
 
 export interface Metrics {
   scale: number;
@@ -94,7 +80,7 @@ export interface Pose {
   wy: number;
 }
 
-export type PetEvent = "hearts" | "pickup" | "drop";
+export type PetEvent = "hearts" | "pickup" | "drop" | "poof";
 
 interface Jump {
   x0: number;
@@ -107,6 +93,7 @@ interface Jump {
 }
 
 const rand = (a: number, b: number) => a + Math.random() * (b - a);
+const pick = (r: Range) => rand(r[0], r[1]);
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
 
 export class Pet {
@@ -115,6 +102,8 @@ export class Pet {
   mode: Mode = "fall";
   facing: 1 | -1 = 1;
   readonly events: PetEvent[] = [];
+  /** Tray "Pause wandering": stays where it is (still alive, still clickable). */
+  paused = false;
 
   private t = 0;
   private vx = 0; // airborne horizontal speed, physical px/s
@@ -135,6 +124,7 @@ export class Pet {
   private prev = { x: 0, y: 0 };
   private vel = { x: 0, y: 0 };
   private impact = 0;
+  private greet = false; // just summoned: say hello after landing
 
   constructor(private m: Metrics, x: number, y: number) {
     this.x = x;
@@ -152,7 +142,7 @@ export class Pet {
     this.t += dt;
     this.updateLook(c, dt);
     this.trackCursor(c, dt);
-    if (this.wiggle > WIGGLE_TO_START && this.playCooldown <= 0 && PLAYABLE.has(this.mode)) this.startPlay(c);
+    if (!this.paused && this.wiggle > PLAY.wiggleToStart && this.playCooldown <= 0 && PLAYABLE.has(this.mode)) this.startPlay(c);
 
     switch (this.mode) {
       case "alert":
@@ -182,7 +172,7 @@ export class Pet {
           // a nap: wake on its own
           this.wait -= dt;
           if (this.wait <= 0) this.set("wake", WAKE_SECS);
-        } else if (env.idle_ms < WAKE_IF_IDLE_UNDER_MS) {
+        } else if (env.idle_ms < sleep.wakeIfIdleUnderMs) {
           this.set("wake", WAKE_SECS); // the human is back
         }
         break;
@@ -207,8 +197,8 @@ export class Pet {
   private lift(): number {
     if (this.mode === "pounce" && this.pounce) return (this.pounce.y - this.y) / this.s;
     const j = this.jump;
-    if (this.mode === "jump" && j && this.t >= JUMP_CROUCH) {
-      const u = clamp((this.t - JUMP_CROUCH) / j.dur, 0, 1);
+    if (this.mode === "jump" && j && this.t >= JUMP.crouchSecs) {
+      const u = clamp((this.t - JUMP.crouchSecs) / j.dur, 0, 1);
       return (j.y0 + (j.y1 - j.y0) * u - this.y) / this.s;
     }
     return 0;
@@ -221,10 +211,15 @@ export class Pet {
     this.set("held");
   }
 
-  /** Hotkey summon: drop in at the cursor. */
+  /** Hotkey summon: pops in just above the cursor, drops, then says hello. */
   summon(c: Cursor) {
     this.x = c.x;
-    this.y = c.y;
+    this.y = c.y - config.summon.dropFrom * this.s;
+    this.prev = { x: this.x, y: this.y };
+    this.vel = { x: 0, y: 0 };
+    this.jump = this.pounce = null;
+    this.greet = true;
+    this.events.push("poof");
     this.startFall();
   }
 
@@ -261,25 +256,52 @@ export class Pet {
   }
 
   private decide(env: Env) {
-    if (env.idle_ms > SLEEP_AFTER_MS) return this.set("sleep");
-    const r = Math.random();
-    if (r < 0.25 && this.tryJump(env)) return;
-    if (r < 0.55) return this.startWalk(env);
-    if (r < 0.64) return this.set("sit", rand(4, 10));
-    if (r < 0.7) return this.set("groom", rand(4.5, 7)); // wash up
-    if (r < 0.75) return this.set("sniff", rand(2, 4)); // something interesting on the ground
-    if (r < 0.79) return this.set("scratch", animSecs("scratch") * 2); // itch
-    if (r < 0.82) return this.set("meow", animSecs("meow") + 0.2);
-    if (r < 0.87) return this.set("rest", rand(6, 14)); // lie down a while
-    if (r < 0.9) return this.set("sleep", rand(15, 40)); // catnap
-    this.set("idle", rand(1.5, 4));
+    if (env.idle_ms > sleep.afterIdleMs) return this.set("sleep");
+    if (this.greet) {
+      // just summoned: hello!
+      this.greet = false;
+      this.events.push("hearts");
+      return this.set("happy", HAPPY_SECS);
+    }
+    let choice = this.choose();
+    if (choice === "jump" && !this.tryJump(env)) choice = "walk";
+    switch (choice) {
+      case "jump":
+        return;
+      case "walk":
+        return this.startWalk(env);
+      case "sit":
+        return this.set("sit", pick(wander.sitSecs));
+      case "groom":
+        return this.set("groom", pick(wander.groomSecs)); // wash up
+      case "sniff":
+        return this.set("sniff", pick(wander.sniffSecs)); // something interesting on the ground
+      case "scratch":
+        return this.set("scratch", animSecs("scratch") * wander.scratchRepeats); // itch
+      case "meow":
+        return this.set("meow", animSecs("meow") + 0.2);
+      case "rest":
+        return this.set("rest", pick(wander.restSecs)); // lie down a while
+      case "nap":
+        return this.set("sleep", pick(sleep.napSecs)); // catnap
+      case "idle":
+        return this.set("idle", pick(wander.idleSecs));
+    }
+  }
+
+  /** Weighted random pick from config.wander.weights (only staying put while paused). */
+  private choose(): Choice {
+    const opts = (Object.entries(wander.weights) as [Choice, number][]).filter(([k]) => !this.paused || STAY_PUT.has(k));
+    let r = Math.random() * opts.reduce((sum, [, w]) => sum + w, 0);
+    for (const [k, w] of opts) if ((r -= w) < 0) return k;
+    return "idle";
   }
 
   private updateLook(c: Cursor, dt: number) {
     const s = this.s;
     const dx = c.x - this.x;
     const dy = c.y - (this.y - 50 * s);
-    const near = Math.hypot(dx, dy) < NEAR_CURSOR * s;
+    const near = Math.hypot(dx, dy) < CURSOR.lookDist * s;
     const tx = near ? clamp(dx / (120 * s), -1, 1) : 0;
     const ty = near ? clamp(dy / (120 * s), -1, 1) : 0;
     const k = Math.min(1, dt * 8);
@@ -303,24 +325,24 @@ export class Pet {
     this.cur.y = c.y;
     this.cur.speed += (v - this.cur.speed) * Math.min(1, dt * 6);
     this.cur.still = this.cur.speed < 25 ? this.cur.still + dt : 0;
-    const teasing = this.cursorInPlayRange(c) && this.cur.speed > WIGGLE_SPEED;
+    const teasing = this.cursorInPlayRange(c) && this.cur.speed > PLAY.wiggleSpeed;
     this.wiggle = teasing ? this.wiggle + dt : Math.max(0, this.wiggle - dt * 0.5);
   }
 
   private cursorInPlayRange(c: Cursor) {
     const s = this.s;
-    return Math.abs(c.x - this.x) < PLAY_RANGE_X * s && c.y > this.y - PLAY_RANGE_UP * s && c.y < this.y + PLAY_RANGE_DOWN * s;
+    return Math.abs(c.x - this.x) < PLAY.rangeX * s && c.y > this.y - PLAY.rangeUp * s && c.y < this.y + PLAY.rangeDown * s;
   }
 
   private startPlay(c: Cursor) {
     this.wiggle = 0;
-    this.playLeft = rand(8, 15);
+    this.playLeft = pick(PLAY.sessionSecs);
     this.faceToward(c.x);
     this.set("alert", 0.5);
   }
 
   private endPlay() {
-    this.playCooldown = rand(10, 25);
+    this.playCooldown = pick(PLAY.cooldownSecs);
     this.set("sit", rand(3, 6));
   }
 
@@ -344,7 +366,7 @@ export class Pet {
         return;
       case "stalk":
         this.faceToward(c.x);
-        if (this.cur.still > BORED_AFTER_STILL || this.playLeft <= 0) return this.endPlay();
+        if (this.cur.still > PLAY.boredAfterStill || this.playLeft <= 0 || this.paused) return this.endPlay();
         if ((this.wait -= dt) <= 0) this.nextPlayMove(env, c);
         return;
       case "chase": {
@@ -352,13 +374,13 @@ export class Pet {
         this.faceToward(tx);
         this.x += this.facing * RUN_SPEED * s * dt;
         this.walkPhase += dt * RUN_STRIDE_RATE;
-        if (Math.abs(tx - this.x) < POUNCE_RANGE * s * 0.8 || this.t > 3) this.set("stalk", rand(0.15, 0.35));
+        if (Math.abs(tx - this.x) < PLAY.pounceRange * s * 0.8 || this.t > 3) this.set("stalk", rand(0.15, 0.35));
         return;
       }
       case "pounce": {
         const p = this.pounce;
         if (!p) return this.set("stalk", 0.3);
-        const u = Math.min(1, this.t / POUNCE_SECS);
+        const u = Math.min(1, this.t / PLAY.pounceSecs);
         this.x = p.x0 + (p.x1 - p.x0) * u;
         this.y = p.y - p.h * 4 * u * (1 - u);
         if (u < 1) return;
@@ -379,7 +401,7 @@ export class Pet {
     const s = this.s;
     const tx = this.playTarget(env, c.x);
     this.faceToward(tx);
-    if (Math.abs(tx - this.x) > POUNCE_RANGE * s) return this.set("chase");
+    if (Math.abs(tx - this.x) > PLAY.pounceRange * s) return this.set("chase");
     // leap higher when the cursor is up in the air
     const up = clamp(this.y - c.y, 0, 140 * s);
     this.pounce = { x0: this.x, x1: tx, y: this.y, h: 22 * s + up * 0.6 };
@@ -393,7 +415,7 @@ export class Pet {
     const span = this.currentSpan(env);
     let tx = rand(span.left, span.right);
     // Sometimes stroll right off the edge of a window.
-    if (this.ledgeId !== null && Math.random() < 0.15) {
+    if (this.ledgeId !== null && Math.random() < wander.walkOffLedgeChance) {
       tx = Math.random() < 0.5 ? span.left - 40 * s : span.right + 40 * s;
     }
     if (Math.abs(tx - this.x) < 20 * s) return this.set("idle", 1);
@@ -406,7 +428,7 @@ export class Pet {
     this.x += this.facing * WALK_SPEED * this.s * dt;
     this.walkPhase += dt * STRIDE_RATE;
     const arrived = this.facing > 0 ? this.x >= this.targetX : this.x <= this.targetX;
-    if (arrived) this.set("idle", rand(1, 3));
+    if (arrived) this.set("idle", pick(wander.pauseAfterWalkSecs));
   }
 
   private tryJump(env: Env): boolean {
@@ -418,9 +440,9 @@ export class Pet {
       const hi = l.right - 24 * s;
       if (hi <= lo) continue;
       const up = this.y - l.y;
-      if (Math.abs(up) < 24 * s || up > 420 * s || up < -500 * s) continue;
+      if (Math.abs(up) < JUMP.minRise * s || up > JUMP.maxRise * s || up < -JUMP.maxDrop * s) continue;
       const tx = clamp(this.x + rand(-120, 120) * s, lo, hi);
-      if (Math.abs(tx - this.x) > 480 * s) continue;
+      if (Math.abs(tx - this.x) > JUMP.maxReach * s) continue;
       options.push({ l, tx });
     }
     if (!options.length) return false;
@@ -445,8 +467,8 @@ export class Pet {
   private doJump(env: Env) {
     const j = this.jump;
     if (!j) return this.startFall();
-    if (this.t < JUMP_CROUCH) return;
-    const u = (this.t - JUMP_CROUCH) / j.dur;
+    if (this.t < JUMP.crouchSecs) return;
+    const u = (this.t - JUMP.crouchSecs) / j.dur;
     if (u < 1) {
       this.x = j.x0 + (j.x1 - j.x0) * u;
       this.y = j.y0 + (j.y1 - j.y0) * u - j.h * 4 * u * (1 - u);
@@ -473,7 +495,7 @@ export class Pet {
       this.set(this.grab.prev === "sleep" ? "wake" : "happy", this.grab.prev === "sleep" ? WAKE_SECS : HAPPY_SECS);
       return;
     }
-    if (Math.hypot(c.x - this.grab.x, c.y - this.grab.y) > DRAG_THRESHOLD * this.s) {
+    if (Math.hypot(c.x - this.grab.x, c.y - this.grab.y) > CURSOR.dragThreshold * this.s) {
       this.ledgeId = null;
       this.events.push("pickup");
       this.set("drag");
@@ -487,7 +509,7 @@ export class Pet {
       this.events.push("drop");
       // keep the mouse's momentum: a flick throws the cat
       const s = this.s;
-      this.startFall(clamp(this.vel.x, -THROW_MAX, THROW_MAX) * s, clamp(this.vel.y, -THROW_MAX, THROW_MAX) * s);
+      this.startFall(clamp(this.vel.x, -physics.throwMax, physics.throwMax) * s, clamp(this.vel.y, -physics.throwMax, physics.throwMax) * s);
     }
   }
 
@@ -507,15 +529,15 @@ export class Pet {
     this.impact = clamp((v - 300) / 1500, 0, 1);
     this.vy = 0;
     this.vx = 0;
-    this.set("land", this.impact > HARD_LANDING ? DIZZY_SECS : 0.35);
+    this.set("land", this.impact > physics.hardLanding ? physics.dizzySecs : 0.35);
   }
 
   private doFall(dt: number, env: Env) {
     const s = this.s;
-    this.vy = Math.min(this.vy + GRAVITY * s * dt, MAX_FALL * s);
+    this.vy = Math.min(this.vy + physics.gravity * s * dt, physics.maxFallSpeed * s);
     const mon = this.monitorAt(env);
     // thrown sideways: drift, slow down, bounce softly off screen edges
-    this.vx *= Math.exp(-AIR_DRAG * dt);
+    this.vx *= Math.exp(-physics.airDrag * dt);
     this.x += this.vx * dt;
     const lo = mon.left + 30 * s;
     const hi = mon.right - 30 * s;

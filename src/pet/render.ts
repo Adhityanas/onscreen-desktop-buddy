@@ -1,5 +1,6 @@
 import type { Mode, Pose } from "./brain";
 import atlas from "./atlas.json";
+import { config } from "./config";
 
 // Pixel-perfect sprite renderer. Frames come from public/sprites/cat.png, built
 // by tools/build_atlas.py from src/pet/animations.json. Every art pixel is drawn
@@ -30,16 +31,17 @@ export function animSecs(name: AnimName): number {
   return a.right.frames.length / a.fps;
 }
 
-const CHASE_FPS = 14; // walk cycle played fast for running
+const CHASE_FPS = config.play.chaseFps; // walk cycle played fast for running
+const CROUCH_SECS = config.jump.crouchSecs;
 const TURN_SECS = 0.12;
-const DIZZY_IMPACT = 0.75; // matches HARD_LANDING in brain.ts
+const DIZZY_IMPACT = config.physics.hardLanding;
 const SLEEPS: AnimName[] = ["sleep1", "sleep2", "sleep3", "sleep4"];
 
 const HEART_BMP = [".X.X.", "XXXXX", ".XXX.", "..X.."];
 const Z_BMP = ["XXXX", "..X.", ".X..", "XXXX"];
 
 interface Particle {
-  kind: "heart" | "dust";
+  kind: "heart" | "dust" | "spark";
   /** World position, logical px (so dust stays put while the cat moves on). */
   x: number;
   y: number;
@@ -110,6 +112,23 @@ export class Renderer {
     }
   }
 
+  /** Wipe everything (pet hidden); particles too, so nothing resumes mid-air. */
+  clear() {
+    this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+    this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    this.particles = [];
+  }
+
+  /** Summon entrance: a ring of sparkles bursting out around the cat. */
+  spawnPoof(p: Pose) {
+    const n = 12;
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2;
+      const v = 70 + Math.random() * 40;
+      this.particles.push({ kind: "spark", x: p.wx, y: p.wy - 30, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 20, age: 0, life: 0.45 + Math.random() * 0.2 });
+    }
+  }
+
   /** Is this point (device px, relative to the window) on the cat? Pixel-exact box test. */
   hit(lx: number, ly: number): boolean {
     if (!this.shown) return false;
@@ -143,6 +162,7 @@ export class Renderer {
     if (this.img.complete && this.img.naturalWidth) this.blit(this.shown);
     if (p.mode === "sleep") this.zzz(p.facing);
     this.drawParticles(p, dt, "heart");
+    this.drawParticles(p, dt, "spark");
   }
 
   // ---- frames -------------------------------------------------------------
@@ -217,7 +237,7 @@ export class Renderer {
       case "fall":
         return this.at("sprawl", t);
       case "jump":
-        return t < 0.18 ? this.at("crouch", t) : this.at("leap", t);
+        return t < CROUCH_SECS ? this.at("crouch", t) : this.at("leap", t);
       case "land":
         if (p.impact > DIZZY_IMPACT) return this.at("hiss", t); // grumpy after a hard landing
         return this.at("crouch", t);
@@ -274,7 +294,7 @@ export class Renderer {
         this.puff(p.wx + side * (10 + Math.random() * 12), p.wy - 2, side * (30 + Math.random() * 40 + p.impact * 40), -10 - Math.random() * 10);
       }
     }
-    if ((p.mode === "jump" && this.lastMode === "jump" && p.t >= 0.18 && p.t - dt < 0.18) || (entered && p.mode === "pounce")) {
+    if ((p.mode === "jump" && this.lastMode === "jump" && p.t >= CROUCH_SECS && p.t - dt < CROUCH_SECS) || (entered && p.mode === "pounce")) {
       for (let i = 0; i < 2; i++) this.puff(p.wx - p.facing * 8, p.wy - 2, -p.facing * (40 + Math.random() * 30), -8);
     }
     if (p.mode === "chase") {
@@ -307,6 +327,20 @@ export class Renderer {
         ctx.fillStyle = "#e8dccb";
         const sz = u < 0.5 ? S : half;
         ctx.fillRect(x, y, sz, sz);
+      } else if (kind === "spark") {
+        q.vx *= Math.exp(-dt * 3);
+        q.vy *= Math.exp(-dt * 3);
+        ctx.globalAlpha = 1 - u;
+        // a little plus-shaped twinkle that shrinks to a dot
+        // gold then orange: saturated enough to read on white pages and dark themes alike
+        ctx.fillStyle = u < 0.5 ? "#ffc23d" : "#ff8a3d";
+        ctx.fillRect(x, y, half, half);
+        if (u < 0.6) {
+          ctx.fillRect(x - half, y, half, half);
+          ctx.fillRect(x + half, y, half, half);
+          ctx.fillRect(x, y - half, half, half);
+          ctx.fillRect(x, y + half, half, half);
+        }
       } else {
         const wob = Math.round(Math.sin(q.age * 9)) * half;
         ctx.globalAlpha = Math.min(1, (1 - u) * 3);
